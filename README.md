@@ -1,0 +1,44 @@
+# Intrusion monitoring
+
+From the project folder, start the collector and dashboard together with the Python environment used to train the model.
+
+```powershell
+& 'C:\Programs\anaconda3\python.exe' live_collector.py --dashboard
+```
+
+Open [the live monitor](http://127.0.0.1:8501). The collector runs while its process is active, including when the browser tab is closed. Press Ctrl+C in the launch terminal to stop it. If Streamlit is already serving this project, start `live_collector.py` without `--dashboard`. For another Python 3.14 environment, install `requirements.txt` first.
+
+## Live data sources
+
+- **Host** records the initial snapshot of established, non-loopback TCP connections and newly observed sockets every two seconds. Its rule flags a process contacting 12 distinct ports on one peer within 60 seconds, excluding connections on local listening ports. Polling can miss short-lived connections. These alerts warrant investigation.
+- **Model** scores completed flows using the 16 CIC-IDS2017 measurements. Random Forest and XGBoost each use a cutoff chosen on Thursday validation data. A local flow exporter supplies these measurements.
+
+To connect a local exporter writing an append-only CSV, run the forwarder in a second terminal. Replace the path with the exporter's output file.
+
+```powershell
+& 'C:\Programs\anaconda3\python.exe' forward_flows.py 'C:\flows\active.csv' --sensor workstation
+```
+
+On first attachment the forwarder starts at the end of an existing file. It sends completed rows, retries temporary network failures, and checkpoints accepted batches. Restart with the same path and sensor name to resume. Each flow must occupy one line with the feature columns listed in the dashboard's input schema.
+
+Add `--model xgboost` to the forwarder command or submit the same JSON to `/v1/flows/xgboost` to score new flows with XGBoost. Random Forest is the default at `/v1/flows`. After a collector update, restart its process and check `/health` for `xgboost` in `available_models`. Each sensor and flow ID is stored once, including across model changes. The live event table records the model used for new predictions. For sample data or uploaded CSVs, use **Prediction model** in the sidebar. From Python, use `predict_flows("flows.csv", "flow_detector_xgboost.joblib")`.
+
+Sensor software can also POST JSON directly to `http://127.0.0.1:8510/v1/flows`. The dashboard's **Sensors and collection** section shows the request structure. Send a sensor name and 1–256 flows, each with a stable ID and its feature values. Destination IP is optional. Use numbers or null for missing measurements. The response reports accepted and duplicate counts. Both services bind to loopback.
+
+## Alert review
+
+The live monitor reads collector capabilities from `/health` every five seconds. **Sensors and collection** lists the models loaded by the running collector. Sample and uploaded CSVs use the model files available on disk.
+
+Choose **Open alerts**, select an event and an analyst verdict, and click **Save verdict**. The choices are **Confirmed threat**, **False alarm**, and **Inconclusive**. **Review outcomes** groups alert and verdict counts by detector, model, and cutoff. A legacy review with no verdict can be classified under **Reviewed**. The first saved verdict wins if two analysts review the same event concurrently. The collector keeps observations and verdicts for 24 hours in `.runtime/events.sqlite3`. The event table shows the 200 newest matching events. Times are in UTC.
+
+## Cross-flow patterns
+
+For time-window analysis, send `source_ip` and `observed_at` on each flow. Use an ISO 8601 timestamp with an offset, for example `2026-12-07T12:00:00+05:30`. Include `destination_ip` for per-peer counts. Older exporters can continue sending only model measurements. The CSV forwarder recognizes `Source IP` / `Src IP`, `Destination IP` / `Dst IP`, and `Timestamp` / `observed_at`. For a local timestamp such as `07/12/2026 12:00:00`, specify `--timestamp-format "%d/%m/%Y %H:%M:%S" --timezone Asia/Kolkata` if that matches the exporter.
+
+The collector counts distinct destination ports per sensor and source, and flows from that source to the same peer, over the preceding 60 seconds of observation time. A **Pattern** finding opens at 12 distinct ports or 20 flows to one peer. The latter is an initial review threshold: normal applications can also cross it. Each rule produces at most one finding per source and UTC minute, and per peer for the repeated-flow rule. Late observations update affected windows among retained records. Duplicate flow IDs do not add observations. These rules use exporter metadata independently of the 16-feature classifiers.
+
+## Extra Trees background trial
+
+The final trial cell in `model.ipynb` produces `flow_detector_extratrees.joblib`. At startup the collector enables the trial when Extra Trees and XGBoost are present with matching feature schemas. Every new model flow receives a background score from each, even when Random Forest is the primary detector. Only the primary detector and explicit pattern rules open alerts.
+
+**Extra Trees trial** shows comparisons, disagreements and a reproducible sample of up to 20 Extra Trees-only flows per UTC receipt day within retention. Record trial verdicts there to assess additional detections and review workload on fresh traffic. Trial verdicts are counted separately from operational alert verdicts.

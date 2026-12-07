@@ -1,0 +1,180 @@
+"""Streamlit views for the local collector."""
+
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+import time
+from http.client import HTTPException
+from urllib.request import urlopen
+
+import altair as alt
+import pandas as pd
+import streamlit as st
+
+from live_store import DB_PATH, RETENTION, connect, initialize
+from flow_prediction import MODEL_LABELS
+from analyst_review import show_outcomes, show_trial, verdict_form
+
+HEALTH_URL = "http://127.0.0.1:8510/health"
+
+
+@st.cache_resource
+def ensure_review_schema(path):
+    initialize(path)
+    return True
+
+
+def collector_health():
+    try:
+        with urlopen(HEALTH_URL, timeout=1) as response:
+            data = json.loads(response.read(65536))
+        if isinstance(data,dict) and data.get("service") == "flow-collector":
+            return data
+    except (OSError, HTTPException, ValueError):
+        pass
+    return {}
+
+
+def event_table(rows):
+    frame = pd.DataFrame.from_records([dict(row) for row in rows])
+    frame["Model"] = frame.get("model_name")
+    frame["Received (UTC)"] = pd.to_datetime(frame.pop("received"), unit="s", utc=True).dt.strftime("%H:%M:%S")
+    frame["Status"] = [
+        "Reviewed" if pd.notna(reviewed) else "Open" if pd.notna(finding) else "Observed"
+        for finding, reviewed in zip(frame["finding"], frame["reviewed"])
+    ]
+    frame["Observed (UTC)"] = pd.to_datetime(frame["observed"], unit="s", utc=True).dt.strftime("%Y-%m-%d %H:%M:%S")
+    return frame.rename(columns={"id": "ID", "kind": "Detector", "source": "Sensor / process",
+                                 "remote_ip": "Peer IP", "port": "Port", "score": "Attack score",
+                                 "source_ip":"Source IP","distinct_ports":"Ports / 60s","peer_flows":"Peer flows / 60s",
+                                 "finding": "Finding","verdict":"Verdict","cutoff":"Cutoff"})[
+        ["ID", "Received (UTC)", "Status", "Verdict","Detector", "Model", "Sensor / process",
+         "Source IP","Peer IP", "Port","Observed (UTC)", "Ports / 60s","Peer flows / 60s","Attack score","Cutoff","Finding"]
+    ]
+
+
+@st.fragment(run_every="3s")
+def live_view():
+    if not DB_PATH.is_file():
+        st.info("Waiting for the local collector. Start it from the project folder.")
+        st.code("python live_collector.py", language="powershell")
+        return
+    now = time.time()
+    since = now - RETENTION
+    ensure_review_schema(DB_PATH)
+    view = st.segmented_control("Event feed", ["Activity", "Open alerts", "Reviewed","Review outcomes","Extra Trees trial"],
+                                default="Activity", required=True, key="live_feed")
+    if view == "Review outcomes":
+        show_outcomes(since)
+        return
+    if view == "Extra Trees trial":
+        show_trial(since, now)
+        return
+    where = {"Activity": "", "Open alerts": "AND finding IS NOT NULL AND reviewed IS NULL",
+             "Reviewed": "AND reviewed IS NOT NULL"}[view]
+    with closing(connect()) as db:
+        db.execute("BEGIN")
+        state = db.execute("SELECT * FROM collector LIMIT 1").fetchone()
+        totals = db.execute("""
+            SELECT COUNT(CASE WHEN kind='Model' THEN 1 END) AS scored,
+                   COUNT(CASE WHEN finding IS NOT NULL AND reviewed IS NULL THEN 1 END) AS pending,
+                   MAX(CASE WHEN kind='Model' THEN received END) AS last_flow
+            FROM events WHERE received>=?
+        """, (since,)).fetchone()
+        rows = db.execute(f"SELECT * FROM events WHERE received>=? {where} ORDER BY id DESC LIMIT 200",
+                          (since,)).fetchall()
+        buckets = db.execute("""
+            SELECT CAST(received / 60 AS INTEGER) AS minute, kind, COUNT(*) AS n
+            FROM events WHERE received>=? GROUP BY minute, kind
+        """, (60 * (int(now // 60) - 59),)).fetchall()
+
+    if state is None or now - state["heartbeat"] > 12:
+        st.warning("Collector offline or starting. History is available. Start live_collector.py to resume collection.")
+    elif state["status"] != "Monitoring":
+        st.warning(state["status"])
+    else:
+        stamp = datetime.fromtimestamp(state["heartbeat"], timezone.utc).strftime("%H:%M:%S UTC")
+        st.caption(f":green[●] Host sensor online · Last poll {stamp} · Dashboard refreshes every 3 seconds")
+    last_flow = totals["last_flow"]
+    st.caption("Latest model flow · " + (datetime.fromtimestamp(last_flow, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+               if last_flow else "Waiting for a flow exporter"))
+    metrics = st.columns(3)
+    active = state["connections"] if state and now - state["heartbeat"] <= 12 else None
+    metrics[0].metric("Established TCP connections", "—" if active is None else active, border=True)
+    metrics[1].metric("Flows scored · 24h", f"{totals['scored']:,}", border=True)
+    metrics[2].metric("Open alerts · 24h", f"{totals['pending']:,}", border=True)
+
+    st.subheader("Activity over the last hour")
+    minutes = pd.RangeIndex(int(now // 60) - 59, int(now // 60) + 1, name="minute")
+    counts = pd.DataFrame(0, index=minutes, columns=["Host", "Model","Pattern"])
+    for item in buckets:
+        if item["minute"] in counts.index:
+            counts.loc[item["minute"], item["kind"]] = item["n"]
+    counts.index = pd.to_datetime(counts.index * 60, unit="s", utc=True)
+    data = counts.rename_axis("Minute").reset_index().melt("Minute", var_name="Detector", value_name="Events")
+    chart = alt.Chart(data).mark_bar().encode(
+        x=alt.X("Minute:T", scale=alt.Scale(type="utc"), title="Time (UTC)", axis=alt.Axis(format="%H:%M")),
+        y=alt.Y("Events:Q", stack="zero", title="Events"),
+        color=alt.Color("Detector:N", scale=alt.Scale(domain=["Host", "Model","Pattern"], range=["#267974", "#B65930","#5253A3"]),
+                        legend=alt.Legend(orient="top")),
+        tooltip=["Detector:N", "Events:Q"],
+    )
+    st.altair_chart(chart.properties(height=165), width="stretch")
+    st.subheader({"Activity": "Recent activity", "Open alerts": "Alerts awaiting review",
+                  "Reviewed": "Reviewed alerts"}[view])
+    if not rows:
+        st.info({"Activity": "Waiting for events.", "Open alerts": "No open alerts in the last 24 hours.",
+                 "Reviewed": "No alerts have been reviewed in the last 24 hours."}[view])
+        return
+    table = event_table(rows)
+    st.dataframe(table, hide_index=True, width="stretch", height=350,
+                 column_config={"Attack score": st.column_config.NumberColumn(format="%.5f"),
+                                "Port": st.column_config.NumberColumn(format="%d")})
+    st.caption("Latest 200 matching events · 24-hour retention")
+    if view in ("Open alerts","Reviewed"):
+        options = {row["id"]: f"#{row['id']} · {row['source']} · {row['finding']}" for row in rows
+                   if row["finding"] and row["verdict"] is None}
+        if options:
+            verdict_form(options)
+
+
+@st.fragment(run_every="5s")
+def sensor_setup():
+    health = collector_health()
+    advertised = health.get("available_models")
+    if advertised is None and health.get("model") == "Random Forest":
+        advertised = ["random_forest"]
+    active = [key for key in MODEL_LABELS if isinstance(advertised,list) and key in advertised]
+    if not active:
+        st.warning("No live scoring model advertised by the collector. CSV scoring is available in the sidebar.")
+        return
+    st.caption("Live scoring · " + ", ".join(MODEL_LABELS[k] for k in active)
+               + (" · Extra Trees trial active" if health.get("shadow_trial") else " · Extra Trees trial offline"))
+    with st.expander("Sensors and collection"):
+        st.markdown("**Windows host sensor**")
+        st.write("Every two seconds the collector samples established TCP connections with a non-loopback peer. "
+                 "It records the initial snapshot and newly observed sockets. A host alert opens when one process "
+                 "contacts 12 distinct ports on the same peer in 60 seconds. Short-lived connections may fall between polls.")
+        st.markdown("**Model flow receiver**")
+        model_key = st.selectbox("Live model for this sensor", active,format_func=MODEL_LABELS.get)
+        details = health.get("model_details",{}).get(model_key,{})
+        st.write("To follow an active CICFlowMeter CSV, run the forwarder in the project folder. "
+                 "It sends new, completed rows appended after attachment.")
+        st.code(f'python forward_flows.py "C:\\flows\\active.csv" --sensor workstation --model {model_key}',
+                language="powershell")
+        st.write("Submit completed flow measurements from a local sensor. Each flow is scored immediately using "
+                 "the saved model cutoff. Reusing the same sensor and flow ID within the retention window prevents duplicate events.")
+        suffix = "/xgboost" if model_key == "xgboost" else ""
+        st.code(f"POST http://127.0.0.1:8510/v1/flows{suffix}\nContent-Type: application/json", language="text")
+        if health.get("flow_context"):
+            st.caption("Include source_ip and observed_at (ISO 8601 with offset) for per-source 60-second windows.")
+        if details.get("features"):
+            st.caption(f"Live cutoff · {details['cutoff']:.5f}. Replace the placeholders with measured values.")
+            st.json({"sensor":"sensor-name","model":model_key,"flows":[{"id":"unique-flow-id",
+                     "source_ip":"192.0.2.10","destination_ip":"192.0.2.1","observed_at":"2026-01-01T12:00:00Z",
+                     "features":{name:None for name in details["features"]}}]},expanded=False)
+
+
+def show_live():
+    sensor_setup()
+    live_view()
