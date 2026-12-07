@@ -1,42 +1,5 @@
-"""Shared preprocessing and inference for the notebook and Streamlit app."""
+"""Compatibility imports for the public CSV prediction helper."""
 
-import joblib
-import numpy as np
-import pandas as pd
+from intrusion_monitor.prediction import MODEL_FILES, MODEL_LABELS, predict_flows, prepare_features, score_features
 
-MODEL_FILES = {"random_forest": "flow_detector.joblib", "xgboost": "flow_detector_xgboost.joblib"}
-MODEL_LABELS = {"random_forest": "Random Forest", "xgboost": "XGBoost"}
-
-
-def prepare_features(frame, features):
-    """Select the training columns and clean invalid numeric measurements."""
-    frame = frame.rename(columns=lambda name: str(name).strip())
-    missing = [name for name in features if name not in frame.columns]
-    if missing:
-        raise ValueError(f"Missing flow features: {', '.join(missing)}")
-    repeated = frame.columns[frame.columns.duplicated()].intersection(features)
-    if len(repeated):
-        raise ValueError(f"Repeated flow features: {', '.join(repeated)}")
-    numeric = frame.loc[:, features].apply(pd.to_numeric, errors="coerce")
-    return numeric.replace([np.inf, -np.inf], np.nan)
-
-
-def score_features(features, bundle):
-    """Score cleaned, ordered features with the cutoff selected in validation."""
-    pipeline = bundle["pipeline"]
-    attack_column = list(pipeline.classes_).index(1)
-    scores = (
-        pipeline.predict_proba(features)[:, attack_column]
-        if len(features) else np.array([], dtype=float)
-    )
-    return pd.DataFrame({
-        "Attack score": scores,
-        "Predicted label": np.where(scores >= bundle["threshold"], "Malicious", "Benign"),
-    }, index=features.index)
-
-
-def predict_flows(csv_path, model_path="flow_detector.joblib"):
-    """Return one score and label per CSV record from a trusted model bundle."""
-    bundle = joblib.load(model_path)
-    frame = pd.read_csv(csv_path, encoding_errors="replace")
-    return score_features(prepare_features(frame, bundle["features"]), bundle)
+__all__ = ["MODEL_FILES", "MODEL_LABELS", "predict_flows", "prepare_features", "score_features"]

@@ -11,9 +11,9 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-from live_store import DB_PATH, RETENTION, connect, initialize
-from flow_prediction import MODEL_LABELS
-from analyst_review import show_outcomes, show_trial, verdict_form
+from intrusion_monitor.dashboard.review import show_outcomes, show_trial, verdict_form
+from intrusion_monitor.prediction import MODEL_LABELS
+from intrusion_monitor.store import DB_PATH, RETENTION, connect, initialize
 
 HEALTH_URL = "http://127.0.0.1:8510/health"
 

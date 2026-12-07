@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import pandas as pd
 import streamlit as st
 
-from live_store import VERDICTS, connect, record_verdict
+from intrusion_monitor.store import VERDICTS, connect, record_verdict
 
 
 def verdict_form(options, *, trial=False):

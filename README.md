@@ -1,5 +1,20 @@
 # Intrusion monitoring
 
+## Project layout
+
+| Location | Purpose |
+| --- | --- |
+| [intrusion_monitor/](intrusion_monitor/) | Application code. `collector.py` receives live flows, `forwarder.py` follows CSV exports, `patterns.py` evaluates time windows, and `store.py` manages event history. |
+| [intrusion_monitor/dashboard/](intrusion_monitor/dashboard/) | Streamlit views for CSV predictions, live monitoring, and analyst review. |
+| [intrusion_monitor/prediction.py](intrusion_monitor/prediction.py) | Shared preprocessing and prediction functions. |
+| [notebooks/model.ipynb](notebooks/model.ipynb) | Dataset preparation, training, evaluation, and model export. |
+| [models/](models/) | Trained Random Forest, XGBoost, and Extra Trees bundles. |
+| [data/samples/sample_flows.csv](data/samples/sample_flows.csv) | The dashboard's 128 example flows. |
+| [tests/](tests/) | Regression checks for the entry points and model paths. |
+| `.runtime/` | Local SQLite history and exporter checkpoints. Set `FLOW_MONITOR_DIR` to use a different directory. |
+
+## Run the platform
+
 From the project folder, start the collector and dashboard together with the Python environment used to train the model.
 
 ```powershell
@@ -39,6 +54,14 @@ The collector counts distinct destination ports per sensor and source, and flows
 
 ## Extra Trees background trial
 
-The final trial cell in `model.ipynb` produces `flow_detector_extratrees.joblib`. At startup the collector enables the trial when Extra Trees and XGBoost are present with matching feature schemas. Every new model flow receives a background score from each, even when Random Forest is the primary detector. Only the primary detector and explicit pattern rules open alerts.
+The final trial cell in [the training notebook](notebooks/model.ipynb) produces `models/flow_detector_extratrees.joblib`. At startup the collector enables the trial when Extra Trees and XGBoost are present with matching feature schemas. Every new model flow receives a background score from each, even when Random Forest is the primary detector. Only the primary detector and explicit pattern rules open alerts.
 
 **Extra Trees trial** shows comparisons, disagreements and a reproducible sample of up to 20 Extra Trees-only flows per UTC receipt day within retention. Record trial verdicts there to assess additional detections and review workload on fresh traffic. Trial verdicts are counted separately from operational alert verdicts.
+
+## Train and verify
+
+Install the notebook dependencies with `python -m pip install -r notebooks/requirements.txt`, then open [model.ipynb](notebooks/model.ipynb). Its export cells write to the project's `models/` directory. To run the project checks from the repository root:
+
+```powershell
+python -m unittest discover -s tests -v
+```

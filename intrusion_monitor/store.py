@@ -1,13 +1,11 @@
 """Local event storage shared by the collector and the dashboard."""
 
 from contextlib import closing
-from pathlib import Path
-import os
 import sqlite3
 import time
 
-ROOT = Path(__file__).resolve().parent
-DB_PATH = Path(os.environ.get("FLOW_MONITOR_DIR", ROOT / ".runtime")) / "events.sqlite3"
+from intrusion_monitor.paths import DB_PATH
+
 RETENTION = 24 * 3600
 VERDICTS = ("Confirmed threat", "False alarm", "Inconclusive")
 
