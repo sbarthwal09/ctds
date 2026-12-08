@@ -8,13 +8,20 @@ from operator import itemgetter
 import hashlib
 import json
 
+DEFAULT_PORT_LIMIT = 12
+DEFAULT_PEER_LIMIT = 20
+DEFAULT_WINDOW = 60
+
 
 def flow_context(flow):
     source = flow.get("source_ip")
     if source is not None:
         if not isinstance(source, str):
             raise ValueError("source_ip must be an IP address string.")
-        source = str(ip_address(source))
+        try:
+            source = str(ip_address(source))
+        except ValueError:
+            raise ValueError("source_ip must be an IP address string.") from None
     timestamp = flow.get("observed_at")
     if timestamp is None:
         return source, None
@@ -26,29 +33,30 @@ def flow_context(flow):
     return source, dt.timestamp()
 
 
-def update_windows(db, sensor, affected, received):
-    # A late observation can change windows ending up to 60 seconds later.
+def update_windows(db, sensor, affected, received, *, port_limit=DEFAULT_PORT_LIMIT,
+                   peer_limit=DEFAULT_PEER_LIMIT, window=DEFAULT_WINDOW):
+    # A late observation can change windows ending up to `window` seconds later.
     for source, times in affected.items():
         ranges = []
         for start in sorted(set(times)):
             if ranges and start <= ranges[-1][1]:
-                ranges[-1][1] = start + 60
+                ranges[-1][1] = start + window
             else:
-                ranges.append([start, start + 60])
+                ranges.append([start, start + window])
         for start, end in ranges:
             history = db.execute("""
                 SELECT id,observed,remote_ip,port FROM events WHERE kind='Model'
                 AND source=? AND source_ip=? AND observed>? AND observed<? ORDER BY observed,id
-            """, (sensor, source, start - 60, end))
-            for event, ports, repeats in window_counts(history, start):
+            """, (sensor, source, start - window, end))
+            for event, ports, repeats in window_counts(history, start, window):
                 at, peer = event["observed"], event["remote_ip"]
                 db.execute("UPDATE events SET distinct_ports=?,peer_flows=? WHERE id=?",
                            (ports, repeats, event["id"]))
                 rules = []
-                if ports >= 12:
-                    rules.append(("ports", None, f"{ports} distinct destination ports in 60s"))
-                if peer and repeats >= 20:
-                    rules.append(("peer", peer, f"{repeats} flows to the same peer in 60s"))
+                if ports >= port_limit:
+                    rules.append(("ports", None, f"{ports} distinct destination ports in {window}s"))
+                if peer and repeats >= peer_limit:
+                    rules.append(("peer", peer, f"{repeats} flows to the same peer in {window}s"))
                 for rule, destination, finding in rules:
                     # Coalesce each rule per source and UTC minute, including batch retries.
                     identity = hashlib.sha256(json.dumps([rule,source,destination,int(at//60)]).encode()).hexdigest()
@@ -60,13 +68,13 @@ def update_windows(db, sensor, affected, received):
                     """,(received,sensor,identity,source,at,destination,finding,ports,repeats if peer else None))
 
 
-def window_counts(history, start):
-    """Count retained observations in (t - 60, t], including all events tied at t."""
+def window_counts(history, start, window=DEFAULT_WINDOW):
+    """Count retained observations in (t - window, t], including all events tied at t."""
     queue = deque()
     ports, peers = Counter(), Counter()
     for at, rows in groupby(history, key=itemgetter("observed")):
         group = list(rows)
-        while queue and queue[0]["observed"] <= at - 60:
+        while queue and queue[0]["observed"] <= at - window:
             old = queue.popleft()
             for counts, key in ((ports,old["port"]),(peers,old["remote_ip"])):
                 if key is not None:

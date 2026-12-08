@@ -6,12 +6,15 @@
 | --- | --- |
 | [intrusion_monitor/](intrusion_monitor/) | Application code. `collector.py` receives live flows, `forwarder.py` follows CSV exports, `patterns.py` evaluates time windows, and `store.py` manages event history. |
 | [intrusion_monitor/dashboard/](intrusion_monitor/dashboard/) | Streamlit views for CSV predictions, live monitoring, and analyst review. |
-| [intrusion_monitor/prediction.py](intrusion_monitor/prediction.py) | Shared preprocessing and prediction functions. |
+| [intrusion_monitor/prediction.py](intrusion_monitor/prediction.py) | Shared preprocessing, bundle validation, and prediction functions. |
+| [app.py](app.py), [live_collector.py](live_collector.py), [forward_flows.py](forward_flows.py), [flow_prediction.py](flow_prediction.py) | Thin launchers that keep the documented commands and imports stable. |
 | [notebooks/model.ipynb](notebooks/model.ipynb) | Dataset preparation, training, evaluation, and model export. |
 | [models/](models/) | Trained Random Forest, XGBoost, and Extra Trees bundles. |
 | [data/samples/sample_flows.csv](data/samples/sample_flows.csv) | The dashboard's 128 example flows. |
-| [tests/](tests/) | Regression checks for the entry points and model paths. |
-| `.runtime/` | Local SQLite history and exporter checkpoints. Set `FLOW_MONITOR_DIR` to use a different directory. |
+| [tests/](tests/) | Unit, integration, and layout checks for detection, storage, the receiver, the forwarder, bundles, and configuration. |
+| [pyproject.toml](pyproject.toml), [requirements-dev.txt](requirements-dev.txt), [.github/workflows/ci.yml](.github/workflows/ci.yml) | pytest and ruff settings, developer dependencies, and the Windows CI workflow. |
+| [.streamlit/config.toml](.streamlit/config.toml) | Dashboard theme, loopback binding, upload limit, and telemetry setting. |
+| `.runtime/` | Local SQLite history, exporter checkpoints, and collector logs. Set `FLOW_MONITOR_DIR` to use a different directory. |
 
 ## Run the platform
 
@@ -21,12 +24,16 @@ From the project folder, start the collector and dashboard together with the Pyt
 & 'C:\Programs\anaconda3\python.exe' live_collector.py --dashboard
 ```
 
-Open [the live monitor](http://127.0.0.1:8501). The collector runs while its process is active, including when the browser tab is closed. Press Ctrl+C in the launch terminal to stop it. If Streamlit is already serving this project, start `live_collector.py` without `--dashboard`. For another Python 3.14 environment, install `requirements.txt` first.
+Open [the live monitor](http://127.0.0.1:8501). The collector runs while its process is active, including when the browser tab is closed. Closing the dashboard leaves collection running; press Ctrl+C in the launch terminal to stop the collector. If a dashboard already answers on port 8501 the collector reuses it, otherwise it starts one on the next free port and prints that URL. `.streamlit/config.toml` binds manual Streamlit launches to loopback as well, and the flow receiver always listens on `127.0.0.1`. For another Python 3.14 environment, install `requirements.txt` first.
+
+To run only the dashboard, use `python -m streamlit run app.py --server.address=127.0.0.1`.
 
 ## Live data sources
 
 - **Host** records the initial snapshot of established, non-loopback TCP connections and newly observed sockets every two seconds. Its rule flags a process contacting 12 distinct ports on one peer within 60 seconds, excluding connections on local listening ports. Polling can miss short-lived connections. These alerts warrant investigation.
 - **Model** scores completed flows using the 16 CIC-IDS2017 measurements. Random Forest and XGBoost each use a cutoff chosen on Thursday validation data. A local flow exporter supplies these measurements.
+
+Detection thresholds are configurable with `--port-limit`, `--peer-limit`, and `--window` (or `FLOW_PORT_LIMIT`, `FLOW_PEER_LIMIT`, `FLOW_WINDOW`) on `live_collector.py`. The live monitor reads the active values from `/health`.
 
 To connect a local exporter writing an append-only CSV, run the forwarder in a second terminal. Replace the path with the exporter's output file.
 
@@ -42,7 +49,7 @@ Sensor software can also POST JSON directly to `http://127.0.0.1:8510/v1/flows`.
 
 ## Alert review
 
-The live monitor reads collector capabilities from `/health` every five seconds. **Sensors and collection** lists the models loaded by the running collector. Sample and uploaded CSVs use the model files available on disk.
+The live monitor reads collector capabilities from `/health` every five seconds. **Sensors and collection** lists the models and detection thresholds loaded by the running collector. Sample and uploaded CSVs use the Random Forest or XGBoost bundles on disk; the Extra Trees bundle participates only in the background trial.
 
 Choose **Open alerts**, select an event and an analyst verdict, and click **Save verdict**. The choices are **Confirmed threat**, **False alarm**, and **Inconclusive**. **Review outcomes** groups alert and verdict counts by detector, model, and cutoff. A legacy review with no verdict can be classified under **Reviewed**. The first saved verdict wins if two analysts review the same event concurrently. The collector keeps observations and verdicts for 24 hours in `.runtime/events.sqlite3`. The event table shows the 200 newest matching events. Times are in UTC.
 
@@ -60,8 +67,12 @@ The final trial cell in [the training notebook](notebooks/model.ipynb) produces 
 
 ## Train and verify
 
-Install the notebook dependencies with `python -m pip install -r notebooks/requirements.txt`, then open [model.ipynb](notebooks/model.ipynb). Its export cells write to the project's `models/` directory. To run the project checks from the repository root:
+Install the notebook dependencies with `python -m pip install -r notebooks/requirements.txt`, then open [model.ipynb](notebooks/model.ipynb). Its export cells write to the project's `models/` directory and stamp the library versions used for training. To run the project checks from the repository root:
 
 ```powershell
-python -m unittest discover -s tests -v
+python -m pip install -r requirements-dev.txt
+python -m ruff check .
+python -m pytest -q
 ```
+
+`python -m unittest discover -s tests -v` still runs the layout checks. Continuous integration runs the same lint and test commands on Windows.

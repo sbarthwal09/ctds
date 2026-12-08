@@ -15,9 +15,7 @@ import warnings
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-import joblib
-
-from intrusion_monitor.prediction import MODEL_FILES
+from intrusion_monitor.prediction import MODEL_FILES, bundle_warnings, load_bundle
 from intrusion_monitor.paths import MODEL_DIR
 from intrusion_monitor.store import DB_PATH
 
@@ -98,7 +96,10 @@ def checkpoint(target, identity, offset):
 
 
 def follow(path, sensor, model="random_forest", timestamp_format=None, timezone=None):
-    features = joblib.load(MODEL_DIR / MODEL_FILES[model])["features"]
+    bundle = load_bundle(MODEL_DIR / MODEL_FILES[model])
+    features = bundle["features"]
+    for message in bundle_warnings(bundle):
+        warnings.warn(message)
     cursor_key = sha256(f"{sensor}\n{path.resolve()}".encode()).hexdigest()
     cursor = DB_PATH.parent / "cursors" / f"{cursor_key}.json"
     saved = json.loads(cursor.read_text()) if cursor.is_file() else None

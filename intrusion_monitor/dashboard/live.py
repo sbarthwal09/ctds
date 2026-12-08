@@ -148,14 +148,21 @@ def sensor_setup():
     if not active:
         st.warning("No live scoring model advertised by the collector. CSV scoring is available in the sidebar.")
         return
+    rules = health.get("rules") or {}
+    port_limit = rules.get("port_limit", 12)
+    peer_limit = rules.get("peer_limit", 20)
+    window = rules.get("window", 60)
     st.caption("Live scoring · " + ", ".join(MODEL_LABELS[k] for k in active)
                + (" · Extra Trees trial active" if health.get("shadow_trial") else " · Extra Trees trial offline"))
     with st.expander("Sensors and collection"):
         st.markdown("**Windows host sensor**")
-        st.write("Every two seconds the collector samples established TCP connections with a non-loopback peer. "
-                 "It records the initial snapshot and newly observed sockets. A host alert opens when one process "
-                 "contacts 12 distinct ports on the same peer in 60 seconds. Short-lived connections may fall between polls.")
+        st.write(f"Every two seconds the collector samples established TCP connections with a non-loopback peer. "
+                 f"It records the initial snapshot and newly observed sockets. A host alert opens when one process "
+                 f"contacts {port_limit} distinct ports on the same peer in {window} seconds. "
+                 "Short-lived connections may fall between polls.")
         st.markdown("**Model flow receiver**")
+        st.caption(f"Pattern rules · {port_limit} distinct destination ports or {peer_limit} flows "
+                   f"to one peer within {window} seconds.")
         model_key = st.selectbox("Live model for this sensor", active,format_func=MODEL_LABELS.get)
         details = health.get("model_details",{}).get(model_key,{})
         st.write("To follow an active CICFlowMeter CSV, run the forwarder in the project folder. "
@@ -167,9 +174,13 @@ def sensor_setup():
         suffix = "/xgboost" if model_key == "xgboost" else ""
         st.code(f"POST http://127.0.0.1:8510/v1/flows{suffix}\nContent-Type: application/json", language="text")
         if health.get("flow_context"):
-            st.caption("Include source_ip and observed_at (ISO 8601 with offset) for per-source 60-second windows.")
+            st.caption(f"Include source_ip and observed_at (ISO 8601 with offset) "
+                       f"for per-source {window}-second windows.")
         if details.get("features"):
-            st.caption(f"Live cutoff · {details['cutoff']:.5f}. Replace the placeholders with measured values.")
+            cutoff, budget = details["cutoff"], details.get("budget")
+            note = (f"Live cutoff · {cutoff:.5f} at {budget:g} false alerts / 1,000 benign on validation data."
+                    if budget is not None else f"Live cutoff · {cutoff:.5f}.")
+            st.caption(note + " Replace the placeholders with measured values.")
             st.json({"sensor":"sensor-name","model":model_key,"flows":[{"id":"unique-flow-id",
                      "source_ip":"192.0.2.10","destination_ip":"192.0.2.1","observed_at":"2026-01-01T12:00:00Z",
                      "features":{name:None for name in details["features"]}}]},expanded=False)

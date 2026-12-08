@@ -5,23 +5,25 @@ from io import BytesIO
 from pathlib import Path
 
 import altair as alt
-import joblib
 import numpy as np
 import pandas as pd
 import streamlit as st
 
 from intrusion_monitor.dashboard.live import show_live
 from intrusion_monitor.paths import MODEL_DIR, SAMPLE_PATH
-from intrusion_monitor.prediction import MODEL_FILES, MODEL_LABELS, prepare_features, score_features
+from intrusion_monitor.prediction import (
+    MODEL_FILES, MODEL_LABELS, bundle_warnings, load_bundle, prepare_features, score_features,
+)
 
 
 PAGE_SIZE = 100
+MAX_UPLOAD_ROWS = 250_000
 
 
 @st.cache_resource
 def load_detector(model_path, model_revision):
     # The modification time in the cache key picks up a new notebook export.
-    return joblib.load(model_path)
+    return load_bundle(model_path)
 
 
 def analyze_csv(data, bundle):
@@ -32,8 +34,13 @@ def analyze_csv(data, bundle):
     stream.seek(0)
 
     batches = []
+    rows = 0
     for batch in pd.read_csv(stream, chunksize=20_000, encoding_errors="replace",
                              index_col=False, on_bad_lines="error"):
+        rows += len(batch)
+        if rows > MAX_UPLOAD_ROWS:
+            raise ValueError(f"This CSV exceeds the {MAX_UPLOAD_ROWS:,}-flow limit. "
+                             "Split it and upload a smaller file.")
         features = prepare_features(batch, bundle["features"])
         predictions = score_features(features, bundle)
         predictions.insert(0, "Flow", batch.index + 1)
@@ -88,6 +95,11 @@ def main():
         features = bundle["features"]
         cutoff = bundle["threshold"]
         st.caption(f"Alert cutoff · {cutoff:.5f}")
+        budget = bundle.get("validation_budget")
+        if budget is not None:
+            st.caption(f"Validation budget · {budget:g} false alerts / 1,000 benign")
+        for message in bundle_warnings(bundle):
+            st.warning(message)
         with st.expander(f"Input schema · {len(features)} columns"):
             st.text("\n".join(features))
             st.download_button("Download CSV template", pd.DataFrame(columns=features).to_csv(index=False),

@@ -50,10 +50,10 @@ def initialize(path=DB_PATH):
 
 
 def save_events(db, rows, model_name=None):
-    return db.executemany("""
+    db.executemany("""
         INSERT INTO events(received,kind,source,external_id,remote_ip,port,score,cutoff,finding,model_name)
         VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,source,external_id) DO NOTHING
-    """, ((*row, model_name) for row in rows)).rowcount
+    """, ((*row, model_name) for row in rows))
 
 
 def host_update(path, rows, status, count, prune=False):
@@ -63,12 +63,6 @@ def host_update(path, rows, status, count, prune=False):
         db.execute("INSERT OR REPLACE INTO collector VALUES(1,?,?,?)", (now, status, count))
         if prune:
             db.execute("DELETE FROM events WHERE received < ?", (now - RETENTION,))
-
-
-def mark_reviewed(ids, path=DB_PATH):
-    with closing(connect(path)) as db, db:
-        db.executemany("UPDATE events SET reviewed=? WHERE id=? AND finding IS NOT NULL AND reviewed IS NULL",
-                       [(time.time(), int(event_id)) for event_id in ids])
 
 
 def record_verdict(event_id, verdict, *, trial=False, path=DB_PATH):
