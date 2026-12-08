@@ -198,8 +198,8 @@ classified under **Reviewed**. The first saved verdict wins if two analysts revi
 concurrently; a second attempt reports that the event was already reviewed or has expired.
 
 The collector keeps observations and verdicts for 24 hours in `.runtime/events.sqlite3`, pruning
-expired rows every 60 seconds. The event table shows the 200 newest matching events, and all times
-are UTC.
+expired rows every 60 seconds. The event table shows the 200 newest matching events, with times
+shown in your browser's local timezone; the Extra Trees trial table remains UTC.
 
 ## Extra Trees background trial
 

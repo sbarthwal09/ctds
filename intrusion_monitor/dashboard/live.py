@@ -1,11 +1,12 @@
 """Streamlit views for the local collector."""
 
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import time
 from http.client import HTTPException
 from urllib.request import urlopen
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import altair as alt
 import pandas as pd
@@ -35,21 +36,63 @@ def collector_health():
     return {}
 
 
-def event_table(rows):
+def dashboard_timezone():
+    """Use the browser's timezone, falling back to the host's local zone."""
+    try:
+        name = st.context.timezone
+    except Exception:
+        name = None
+    if name:
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    try:
+        offset = st.context.timezone_offset
+    except Exception:
+        offset = None
+    if offset is not None:
+        return timezone(-timedelta(minutes=offset))
+    return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def zone_label(tz):
+    return datetime.now(tz).tzname() or str(tz)
+
+
+def activity_counts(buckets, now, tz):
+    """Bucket the last hour by minute and convert the index to display time."""
+    minutes = pd.RangeIndex(int(now // 60) - 59, int(now // 60) + 1, name="minute")
+    counts = pd.DataFrame(0, index=minutes, columns=["Host", "Model", "Pattern"])
+    for item in buckets:
+        if item["minute"] in counts.index:
+            counts.loc[item["minute"], item["kind"]] = item["n"]
+    counts.index = pd.to_datetime(counts.index * 60, unit="s", utc=True).tz_convert(tz)
+    return counts
+
+
+def event_table(rows, tz=None):
+    tz = tz or dashboard_timezone()
+    zone = zone_label(tz)
+    received_column = f"Received ({zone})"
+    observed_column = f"Observed ({zone})"
     frame = pd.DataFrame.from_records([dict(row) for row in rows])
     frame["Model"] = frame.get("model_name")
-    frame["Received (UTC)"] = pd.to_datetime(frame.pop("received"), unit="s", utc=True).dt.strftime("%H:%M:%S")
+    received = pd.to_datetime(frame.pop("received"), unit="s", utc=True).dt.tz_convert(tz)
+    frame[received_column] = received.dt.strftime("%Y-%m-%d %H:%M:%S")
     frame["Status"] = [
         "Reviewed" if pd.notna(reviewed) else "Open" if pd.notna(finding) else "Observed"
         for finding, reviewed in zip(frame["finding"], frame["reviewed"])
     ]
-    frame["Observed (UTC)"] = pd.to_datetime(frame["observed"], unit="s", utc=True).dt.strftime("%Y-%m-%d %H:%M:%S")
+    observed = pd.to_datetime(frame["observed"], unit="s", utc=True).dt.tz_convert(tz)
+    frame[observed_column] = observed.dt.strftime("%Y-%m-%d %H:%M:%S")
     return frame.rename(columns={"id": "ID", "kind": "Detector", "source": "Sensor / process",
                                  "remote_ip": "Peer IP", "port": "Port", "score": "Attack score",
                                  "source_ip":"Source IP","distinct_ports":"Ports / 60s","peer_flows":"Peer flows / 60s",
                                  "finding": "Finding","verdict":"Verdict","cutoff":"Cutoff"})[
-        ["ID", "Received (UTC)", "Status", "Verdict","Detector", "Model", "Sensor / process",
-         "Source IP","Peer IP", "Port","Observed (UTC)", "Ports / 60s","Peer flows / 60s","Attack score","Cutoff","Finding"]
+        ["ID", received_column, "Status", "Verdict","Detector", "Model", "Sensor / process",
+         "Source IP","Peer IP", "Port", observed_column, "Ports / 60s","Peer flows / 60s",
+         "Attack score","Cutoff","Finding"]
     ]
 
 
@@ -61,6 +104,8 @@ def live_view():
         return
     now = time.time()
     since = now - RETENTION
+    tz = dashboard_timezone()
+    zone = zone_label(tz)
     ensure_review_schema(DB_PATH)
     view = st.segmented_control("Event feed", ["Activity", "Open alerts", "Reviewed","Review outcomes","Extra Trees trial"],
                                 default="Activity", required=True, key="live_feed")
@@ -93,11 +138,13 @@ def live_view():
     elif state["status"] != "Monitoring":
         st.warning(state["status"])
     else:
-        stamp = datetime.fromtimestamp(state["heartbeat"], timezone.utc).strftime("%H:%M:%S UTC")
-        st.caption(f":green[●] Host sensor online · Last poll {stamp} · Dashboard refreshes every 3 seconds")
+        stamp = datetime.fromtimestamp(state["heartbeat"], tz).strftime("%H:%M:%S")
+        st.caption(f":green[●] Host sensor online · Last poll {stamp} {zone} · Dashboard refreshes every 3 seconds")
     last_flow = totals["last_flow"]
-    st.caption("Latest model flow · " + (datetime.fromtimestamp(last_flow, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-               if last_flow else "Waiting for a flow exporter"))
+    if last_flow:
+        st.caption(f"Latest model flow · {datetime.fromtimestamp(last_flow, tz).strftime('%Y-%m-%d %H:%M:%S')} {zone}")
+    else:
+        st.caption("Latest model flow · Waiting for a flow exporter")
     metrics = st.columns(3)
     active = state["connections"] if state and now - state["heartbeat"] <= 12 else None
     metrics[0].metric("Established TCP connections", "—" if active is None else active, border=True)
@@ -105,19 +152,15 @@ def live_view():
     metrics[2].metric("Open alerts · 24h", f"{totals['pending']:,}", border=True)
 
     st.subheader("Activity over the last hour")
-    minutes = pd.RangeIndex(int(now // 60) - 59, int(now // 60) + 1, name="minute")
-    counts = pd.DataFrame(0, index=minutes, columns=["Host", "Model","Pattern"])
-    for item in buckets:
-        if item["minute"] in counts.index:
-            counts.loc[item["minute"], item["kind"]] = item["n"]
-    counts.index = pd.to_datetime(counts.index * 60, unit="s", utc=True)
+    counts = activity_counts(buckets, now, tz)
     data = counts.rename_axis("Minute").reset_index().melt("Minute", var_name="Detector", value_name="Events")
     chart = alt.Chart(data).mark_bar().encode(
-        x=alt.X("Minute:T", scale=alt.Scale(type="utc"), title="Time (UTC)", axis=alt.Axis(format="%H:%M")),
+        x=alt.X("Minute:T", scale=alt.Scale(type="time"), title=f"Time ({zone})",
+                axis=alt.Axis(format="%H:%M")),
         y=alt.Y("Events:Q", stack="zero", title="Events"),
         color=alt.Color("Detector:N", scale=alt.Scale(domain=["Host", "Model","Pattern"], range=["#267974", "#B65930","#5253A3"]),
                         legend=alt.Legend(orient="top")),
-        tooltip=["Detector:N", "Events:Q"],
+        tooltip=["Detector:N", "Events:Q", alt.Tooltip("Minute:T", format="%Y-%m-%d %H:%M")],
     )
     st.altair_chart(chart.properties(height=165), width="stretch")
     st.subheader({"Activity": "Recent activity", "Open alerts": "Alerts awaiting review",
@@ -126,11 +169,11 @@ def live_view():
         st.info({"Activity": "Waiting for events.", "Open alerts": "No open alerts in the last 24 hours.",
                  "Reviewed": "No alerts have been reviewed in the last 24 hours."}[view])
         return
-    table = event_table(rows)
+    table = event_table(rows, tz)
     st.dataframe(table, hide_index=True, width="stretch", height=350,
                  column_config={"Attack score": st.column_config.NumberColumn(format="%.5f"),
                                 "Port": st.column_config.NumberColumn(format="%d")})
-    st.caption("Latest 200 matching events · 24-hour retention")
+    st.caption(f"Latest 200 matching events · 24-hour retention · Times shown in {zone}")
     if view in ("Open alerts","Reviewed"):
         options = {row["id"]: f"#{row['id']} · {row['source']} · {row['finding']}" for row in rows
                    if row["finding"] and row["verdict"] is None}
